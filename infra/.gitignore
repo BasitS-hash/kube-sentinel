@@ -1,0 +1,10 @@
+.gen/
+node_modules/
+cdktf.out/
+*.tsbuildinfo
+terraform.kube-sentinel-ci.tfstate*
+.terraform/
+outputs.json
+
+# kubeconfigs hold cluster-admin client certs - never commit them
+*.kubeconfig

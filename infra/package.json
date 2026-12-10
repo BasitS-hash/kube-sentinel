@@ -1,0 +1,23 @@
+{
+  "name": "kube-sentinel-infra",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CDKTF stack that provisions a throwaway kind cluster for kube-sentinel's live-cluster integration check.",
+  "license": "MIT",
+  "scripts": {
+    "get": "cdktf get",
+    "synth": "cdktf synth",
+    "deploy": "cdktf deploy --auto-approve",
+    "destroy": "cdktf destroy --auto-approve",
+    "compile": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "cdktf-cli": "^0.20.12",
+    "typescript": "^5.7.2"
+  },
+  "dependencies": {
+    "cdktf": "^0.20.12",
+    "constructs": "^10.4.2"
+  }
+}

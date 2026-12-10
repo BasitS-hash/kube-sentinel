@@ -1,0 +1,11 @@
+{
+  "language": "typescript",
+  "app": "npx ts-node --prefer-ts-exts main.ts",
+  "projectId": "kube-sentinel-infra",
+  "sendCrashReports": "false",
+  "terraformProviders": [
+    "tehcyx/kind@0.13.0"
+  ],
+  "terraformModules": [],
+  "codeMakerOutput": ".gen"
+}

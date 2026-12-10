@@ -1,0 +1,213 @@
+name: live-cluster integration
+
+# The claim this workflow tests
+# -----------------------------
+# `kube-sentinel cluster` reads a live API server through kubeconfig. The unit
+# tests cover the translation layer with fakes, and tests/test_cluster_parity.py
+# asserts a manifest scan and a cluster scan agree on identical input. Neither
+# proves the kubernetes client reaches a real API server and returns resources the
+# rule engine can read. This job provisions a cluster with CDKTF, applies the
+# insecure examples, and scans it for real.
+#
+# Why it is a separate workflow
+# -----------------------------
+# It needs Docker, Node, and Terraform, and it takes minutes rather than seconds.
+# Bolting that onto ci.yml would slow down every push for a path that changes
+# rarely. Keeping it separate also keeps the Python package free of a Node
+# toolchain: everything CDKTF needs lives under infra/.
+#
+# Why it does not upload SARIF to code scanning
+# ---------------------------------------------
+# Same reasoning as kube-sentinel-scan.yml: the findings come from deliberately
+# insecure fixtures, so filing them as repository alerts would fill the Security
+# tab with expected results and teach people to ignore it. The SARIF is kept as a
+# build artifact instead.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "src/kube_sentinel/cluster.py"
+      - "src/kube_sentinel/k8s.py"
+      - "examples/insecure/**"
+      - ".github/workflows/cluster-integration.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "src/kube_sentinel/cluster.py"
+      - "src/kube_sentinel/k8s.py"
+      - "examples/insecure/**"
+      - ".github/workflows/cluster-integration.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One cluster name per repository, so overlapping runs would collide.
+  group: live-cluster-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  synth:
+    name: Synthesize the CDKTF stack
+    runs-on: ubuntu-latest
+    # The cheap gate. Catches a broken stack in under a minute, without Docker,
+    # so a typo never costs a full cluster provision.
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Install CDKTF dependencies
+        working-directory: infra
+        run: npm ci
+
+      - name: Generate provider bindings
+        working-directory: infra
+        run: npx cdktf get
+
+      - name: Type-check
+        working-directory: infra
+        run: npm run compile
+
+      - name: Synthesize
+        working-directory: infra
+        run: npx cdktf synth
+
+  scan-live-cluster:
+    name: Provision, scan, destroy
+    runs-on: ubuntu-latest
+    needs: synth
+    timeout-minutes: 20
+    env:
+      # The stack reads this and writes the cluster's kubeconfig here, so no step
+      # has to parse Terraform outputs, and nothing touches ~/.kube/config.
+      KUBE_SENTINEL_KUBECONFIG: ${{ github.workspace }}/kube-sentinel-ci.kubeconfig
+      KUBECONFIG: ${{ github.workspace }}/kube-sentinel-ci.kubeconfig
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Install CDKTF dependencies
+        working-directory: infra
+        run: npm ci
+
+      - name: Generate provider bindings
+        working-directory: infra
+        run: npx cdktf get
+
+      - name: Provision the throwaway cluster
+        working-directory: infra
+        run: npx cdktf deploy --auto-approve
+
+      - name: Confirm the kubeconfig landed where the stack was told to put it
+        run: |
+          test -f "$KUBE_SENTINEL_KUBECONFIG" \
+            || { echo "No kubeconfig at ${KUBE_SENTINEL_KUBECONFIG}"; exit 1; }
+
+      - name: Confirm the control plane answers
+        run: |
+          kubectl cluster-info
+          kubectl get nodes -o wide
+
+      - name: Apply the insecure examples
+        run: |
+          kubectl apply -f examples/insecure
+          # Posture rules read spec, not running state, so the scan does not need
+          # these to schedule. It does need the objects to exist.
+          kubectl get deployments,daemonsets,statefulsets,pods,serviceaccounts,services --all-namespaces
+
+      - name: Install kube-sentinel with the cluster extra
+        run: pip install -e ".[cluster]"
+
+      - name: Scan the live cluster
+        # Exit code 1 means findings, which is the expected outcome against the
+        # insecure fixtures. Only a hard error (2) should fail this step.
+        run: |
+          set +e
+          kube-sentinel cluster --sarif -o kube-sentinel-live.sarif --fail-on CRITICAL
+          code=$?
+          set -e
+          if [ "$code" -ge 2 ]; then
+            echo "kube-sentinel exited ${code}: the live-cluster path errored."
+            exit "$code"
+          fi
+          echo "kube-sentinel exited ${code}."
+
+      - name: Assert the live scan actually found the planted misconfigurations
+        # Without this, an empty SARIF would pass and the integration check would
+        # be worthless: a cluster scan that silently reads nothing is the exact
+        # failure this workflow exists to catch.
+        run: |
+          python3 - <<'PY'
+          import json, sys, pathlib
+
+          sarif = json.loads(pathlib.Path("kube-sentinel-live.sarif").read_text())
+          runs = sarif.get("runs", [])
+          results = [r for run in runs for r in run.get("results", [])]
+          rules = sorted({r.get("ruleId", "?") for r in results})
+
+          print(f"{len(results)} results across {len(rules)} distinct rules")
+          for rule in rules:
+              print(f"  {rule}")
+
+          if not results:
+              sys.exit(
+                  "No findings from the live cluster. The insecure examples were "
+                  "applied, so an empty result set means the cluster read path "
+                  "returned nothing the rules could evaluate."
+              )
+          PY
+
+      - name: Summarise the live findings in the job log
+        run: kube-sentinel cluster || true
+
+      - name: Keep the live SARIF as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kube-sentinel-live-sarif
+          path: kube-sentinel-live.sarif
+          if-no-files-found: error
+
+      - name: Destroy the cluster
+        if: always()
+        working-directory: infra
+        run: npx cdktf destroy --auto-approve
+
+      - name: Remove any container the destroy step missed
+        # Belt and braces for a cancelled job, which can leave the node container
+        # behind and collide with the next run on the cluster name.
+        #
+        # Done with docker rather than `kind delete cluster`: kind is not
+        # preinstalled on GitHub-hosted runners, and this workflow never installs
+        # it, because the provider drives cluster creation. Reaching for the kind
+        # CLI here would have been a no-op that looked like cleanup.
+        if: always()
+        run: |
+          docker rm -f kube-sentinel-ci-control-plane 2>/dev/null || true
+          docker network rm kind 2>/dev/null || true

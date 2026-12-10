@@ -5,6 +5,7 @@
 [![CI](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/ci.yml)
 [![Security](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/security.yml/badge.svg)](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/security.yml)
 [![CodeQL](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/codeql.yml/badge.svg)](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/codeql.yml)
+[![Live cluster](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/cluster-integration.yml/badge.svg)](https://github.com/BasitS-hash/kube-sentinel/actions/workflows/cluster-integration.yml)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
@@ -259,6 +260,26 @@ crash. Three paths in `cluster.py` therefore raise instead of returning:
 `cluster.py` is no longer excluded from the coverage gate. It previously was, which is how 145 lines
 of the only code path that talks to a real cluster sat untested behind a 97% number.
 
+### The live-cluster path is exercised against a real API server
+
+Coverage on `cluster.py` proves the translation layer is tested; it does not prove the
+`kubernetes` client reaches an API server and comes back with resources the rules can read.
+`tests/test_cluster_parity.py` closes part of that gap by asserting a manifest scan and a cluster
+scan agree on identical input, but both sides of that comparison are fed by the test. A scan that
+silently reads nothing is the one failure the parity test cannot see, and it is also the failure
+mode the section above is built to catch — so it is worth catching for real rather than in a fake.
+
+`.github/workflows/cluster-integration.yml` therefore provisions a throwaway single-node `kind`
+cluster with the CDKTF stack in [`infra/`](infra/), applies `examples/insecure`, runs
+`kube-sentinel cluster`, and asserts the resulting SARIF is non-empty before tearing the cluster
+down. An empty result set fails the job with the reason spelled out, because against deliberately
+insecure fixtures "no findings" means the read path returned nothing, not that the cluster is clean.
+
+It runs on changes to `infra/`, `cluster.py`, `k8s.py` or the insecure examples rather than on every
+push: it needs Docker, Node and Terraform and takes minutes, and the path it covers changes rarely.
+Like the self-scan workflow, it keeps its SARIF as a build artifact instead of filing intentional
+fixture findings as repository alerts.
+
 ## Project layout
 
 ```
@@ -276,6 +297,9 @@ src/kube_sentinel/
     ├── workload.py # KS-WL-* (PSS baseline + restricted)
     ├── rbac.py     # KS-RBAC-* (incl. the RBAC↔workload correlation)
     └── networking.py # KS-NET-*
+
+infra/              # CDKTF (TypeScript) stack: throwaway kind cluster for the
+                    # live-cluster integration check. Nothing in src/ imports it.
 ```
 
 ## Development
